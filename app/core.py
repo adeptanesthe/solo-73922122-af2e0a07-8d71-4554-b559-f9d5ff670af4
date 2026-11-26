@@ -15,10 +15,21 @@ Core ideas
   Clean voxel results and unchanged visibility are resolved by walking the
   parent chain (nearest ancestor wins).  Consequently old views stay
   valid forever and backward can use the winners that won "at that time".
+* A :class:`PoolIndex` is the per-frame resident acceleration structure
+  (``O(N*C)`` cells).  Every voxel's id-ordered members are split into
+  buckets of ``ceil(sqrt(M))`` rows with per-bucket per-channel maxima, so
+  one point-visibility flip invalidates exactly one bucket and rebuilding
+  it costs ``O(C * sqrt(M))``.  The index mirrors the visibility state of
+  exactly one view at a time; continuing down the same branch costs only
+  the new batch's actual flips (independent of view depth), while
+  switching branches re-applies just the lineage diff.  Views remain the
+  source of truth — the index is only a cache and never changes what old
+  views or backward see.
 """
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -133,6 +144,11 @@ class Frame:
     channels: int
     coord_dim: int
     created_at: float = field(default_factory=time.time)
+    # Resident sqrt-decomposition index, attached by ``Store.create_frame``.
+    # O(N*C) cells; mirrors exactly one view's visibility state at a time.
+    pool_index: Optional["PoolIndex"] = field(
+        default=None, repr=False, compare=False
+    )
 
     # -- basic helpers ------------------------------------------------------ #
     @property
@@ -407,6 +423,234 @@ def grouped_max_pool(
 
 
 # --------------------------------------------------------------------------- #
+# Sqrt-decomposition pool index (per-frame resident, O(N*C) cells)
+# --------------------------------------------------------------------------- #
+@dataclass
+class PoolIndex:
+    """Mutable per-frame acceleration structure for visibility flips.
+
+    Every voxel's members (ascending point id) are split into buckets of
+    ``ceil(sqrt(M))`` rows.  One visibility flip invalidates exactly one
+    bucket, and rebuilding that bucket costs ``O(C * sqrt(M))`` — this is
+    what makes single-point ablation edits cheap on dense voxels.
+
+    The index mirrors the visibility state of exactly one view (``view``)
+    at any moment.  Views stay immutable delta nodes and remain the source
+    of truth; the index is only a cache, so old views and backward are
+    unaffected by it.
+
+    Resident space is ``O(N*C)`` cells: the bucket count never exceeds
+    ``N`` (one voxel of ``M`` points gets ``ceil(sqrt(M)) <= M`` buckets),
+    so ``feat_flat`` / ``bucket_val`` / ``bucket_win`` dominate at
+    ``<= 3 * N * C`` values plus ``O(N)`` row bookkeeping.
+    """
+
+    frame: Frame
+    view: "View"
+    feat_flat: np.ndarray          # [N, C] features in (voxel, id) member order
+    vis_flat: np.ndarray           # [N] bool visibility, member order
+    row_of_pidx: np.ndarray        # [N] pidx -> flat member row
+    row_bucket: np.ndarray         # [N] flat member row -> bucket id
+    bucket_start: np.ndarray       # [TB] first flat row of each bucket
+    bucket_end: np.ndarray         # [TB] one past the last flat row
+    bucket_val: np.ndarray         # [TB, C] per-bucket visible maxima
+    bucket_win: np.ndarray         # [TB, C] flat row of first visible argmax
+    voxel_bucket_off: np.ndarray   # [V+1] bucket range per voxel
+    bucket_size_max: int           # rows in the largest bucket (<= ceil(sqrt(Mmax)))
+    # Cumulative workload counters (index update work, not view state).
+    flips_applied: int = 0         # visibility flips applied on behalf of edits
+    sync_flips: int = 0            # flips spent switching between branches
+    sync_events: int = 0           # branch-switch synchronizations
+    bucket_recomputes: int = 0     # bucket rebuilds (<= one per flip)
+    bucket_rows_scanned: int = 0   # bucket rows rescanned by rebuilds
+
+    def workload_snapshot(self) -> tuple[int, int, int, int, int]:
+        return (
+            self.flips_applied,
+            self.sync_flips,
+            self.sync_events,
+            self.bucket_recomputes,
+            self.bucket_rows_scanned,
+        )
+
+    def resident_bytes(self) -> int:
+        total = 0
+        for name in (
+            "feat_flat",
+            "vis_flat",
+            "row_of_pidx",
+            "row_bucket",
+            "bucket_start",
+            "bucket_end",
+            "bucket_val",
+            "bucket_win",
+            "voxel_bucket_off",
+        ):
+            total += int(getattr(self, name).nbytes)
+        return total
+
+    def resident_cells(self) -> int:
+        """Total scalar slots across index arrays (to show O(N*C))."""
+        total = 0
+        for name in (
+            "feat_flat",
+            "vis_flat",
+            "row_of_pidx",
+            "row_bucket",
+            "bucket_start",
+            "bucket_end",
+            "bucket_val",
+            "bucket_win",
+            "voxel_bucket_off",
+        ):
+            total += int(getattr(self, name).size)
+        return total
+
+
+def build_pool_index(frame: Frame, root: "View") -> PoolIndex:
+    """Construct the resident index for a frame in ``O(N*C)`` (vectorized)."""
+    n = frame.num_points
+    v = frame.num_voxels
+
+    counts = np.diff(frame.offsets).astype(np.int64)              # [V]
+    bsize = np.maximum(
+        1, np.ceil(np.sqrt(counts.astype(np.float64))).astype(np.int64)
+    )                                                             # [V] bucket rows
+    nbuckets = (counts + bsize - 1) // bsize                      # [V]
+    voxel_bucket_off = np.empty(v + 1, dtype=np.int64)
+    voxel_bucket_off[0] = 0
+    np.cumsum(nbuckets, out=voxel_bucket_off[1:])
+    tb = int(voxel_bucket_off[-1])
+
+    arange_n = np.arange(n, dtype=np.int64)
+    v_of_row = np.repeat(np.arange(v, dtype=np.int64), counts)    # [N]
+    row_bucket = (
+        voxel_bucket_off[v_of_row]
+        + (arange_n - frame.offsets[v_of_row]) // bsize[v_of_row]
+    )
+
+    v_of_bucket = np.repeat(np.arange(v, dtype=np.int64), nbuckets)
+    j_of_bucket = np.arange(tb, dtype=np.int64) - voxel_bucket_off[v_of_bucket]
+    bucket_start = frame.offsets[v_of_bucket] + j_of_bucket * bsize[v_of_bucket]
+    bucket_end = np.minimum(
+        bucket_start + bsize[v_of_bucket], frame.offsets[v_of_bucket + 1]
+    )
+
+    feat_flat = frame.features[frame.members_flat]
+    vis_flat = np.ones(n, dtype=bool)
+    row_of_pidx = np.empty(n, dtype=np.int64)
+    row_of_pidx[frame.members_flat] = arange_n
+
+    # Initial per-bucket maxima via one grouped pass (all points visible).
+    bucket_val, bucket_win = grouped_max_pool(feat_flat, row_bucket, tb, vis_flat)
+    bucket_win = bucket_win.copy()
+    bucket_win[bucket_win >= n] = NO_WINNER
+
+    return PoolIndex(
+        frame=frame,
+        view=root,
+        feat_flat=feat_flat,
+        vis_flat=vis_flat,
+        row_of_pidx=row_of_pidx,
+        row_bucket=row_bucket.astype(np.int64, copy=False),
+        bucket_start=bucket_start.astype(np.int64, copy=False),
+        bucket_end=bucket_end.astype(np.int64, copy=False),
+        bucket_val=bucket_val,
+        bucket_win=bucket_win,
+        voxel_bucket_off=voxel_bucket_off,
+        bucket_size_max=int(bsize.max()) if v else 1,
+    )
+
+
+def _index_recompute_bucket(idx: PoolIndex, b: int) -> None:
+    """Rebuild one bucket: ``O(rows * C)`` with ``rows <= ceil(sqrt(M))``."""
+    s = int(idx.bucket_start[b])
+    e = int(idx.bucket_end[b])
+    idx.bucket_recomputes += 1
+    idx.bucket_rows_scanned += e - s
+    feats = idx.feat_flat[s:e]
+    vis = idx.vis_flat[s:e]
+    if not bool(vis.any()):
+        idx.bucket_val[b, :] = -np.inf
+        idx.bucket_win[b, :] = NO_WINNER
+        return
+    masked = np.where(vis[:, None], feats, -np.inf)
+    vals = masked.max(axis=0)
+    idx.bucket_val[b, :] = vals
+    # First visible row achieving the max per channel; rows are id-ordered,
+    # so the first achiever is the smallest point id (the tie rule).
+    is_max = vis[:, None] & (feats == vals[None, :])
+    idx.bucket_win[b, :] = s + np.argmax(is_max, axis=0)
+
+
+def _index_set_visibility(idx: PoolIndex, pidx: int, visible: bool) -> bool:
+    """Flip one point's visibility in the index; True when it changed."""
+    r = int(idx.row_of_pidx[pidx])
+    if bool(idx.vis_flat[r]) == bool(visible):
+        return False
+    idx.vis_flat[r] = visible
+    idx.flips_applied += 1
+    _index_recompute_bucket(idx, int(idx.row_bucket[r]))
+    return True
+
+
+def _index_query_voxel(idx: PoolIndex, vidx: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(values[C], winner flat rows[C])`` for a voxel in ``O(C * sqrt(M))``."""
+    b0 = int(idx.voxel_bucket_off[vidx])
+    b1 = int(idx.voxel_bucket_off[vidx + 1])
+    bvals = idx.bucket_val[b0:b1]
+    bwins = idx.bucket_win[b0:b1]
+    vals = bvals.max(axis=0)
+    is_max = (bwins >= 0) & (bvals == vals[None, :])
+    has = is_max.any(axis=0)
+    first_bucket = np.argmax(is_max, axis=0)
+    c = idx.frame.channels
+    win_rows = np.where(has, bwins[first_bucket, np.arange(c)], NO_WINNER)
+    return vals, win_rows.astype(np.int64, copy=False)
+
+
+def _sync_index_to_view(idx: PoolIndex, target: "View") -> None:
+    """Make the index mirror ``target``'s visibility state.
+
+    Same-branch continuation (``target`` is a child of the currently
+    indexed view) applies exactly that child's own flips — the pooling
+    index update cost is proportional to the batch, independent of view
+    depth.  Branch switches diff the two lineages' deltas and apply only
+    the visibility flips that actually differ, so interleaved editing of
+    two branches still starts from the specified view's visible points.
+    """
+    cur = idx.view
+    if cur is target:
+        return
+    if target.parent is cur:
+        # Hot path: one step down the same branch.
+        for pidx, state in target.vis_delta.items():
+            _index_set_visibility(idx, pidx, state)
+        idx.view = target
+        return
+    # General path: nearest-ancestor visibility diff over both lineages.
+    keys: set[int] = set()
+    node: Optional[View] = cur
+    while node is not None:
+        keys.update(node.vis_delta)
+        node = node.parent
+    node = target
+    while node is not None:
+        keys.update(node.vis_delta)
+        node = node.parent
+    if keys:
+        cur_state = cur.resolve_visibility(keys)
+        tgt_state = target.resolve_visibility(keys)
+        before = idx.flips_applied
+        for pidx, tvis in tgt_state.items():
+            if cur_state[pidx] != tvis:
+                _index_set_visibility(idx, pidx, tvis)
+        idx.sync_flips += idx.flips_applied - before
+    idx.sync_events += 1
+    idx.view = target
+
+
+# --------------------------------------------------------------------------- #
 # View (immutable delta node)
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -423,6 +667,10 @@ class View:
     changed_pidx: list[int]
     note: Optional[str] = None
     created_at: float = field(default_factory=time.time)
+    # O(1) bookkeeping of the pooling-index work this edit caused
+    # (flips / bucket rebuilds / rows scanned).  Metadata only — the
+    # view's resident state is still just the delta arrays above.
+    index_stats: Optional[dict[str, Any]] = None
 
     # NOTE: a View deliberately does NOT retain request payloads (requested
     # id lists can be huge even when nothing actually changes).  Its resident
@@ -551,6 +799,7 @@ class Store:
             self.frame_order.append(frame_id)
 
             root = self._build_root_view(frame)
+            frame.pool_index = build_pool_index(frame, root)
             self.views[root.view_id] = root
             return frame, root
 
@@ -733,32 +982,47 @@ class Store:
                 {"unknown_point_ids": unknown},
             )
 
-        # ---- desired visibility vs. base ---------------------------------- #
+        # ---- desired visibility vs. base, child construction (locked) ----- #
+        # Everything that touches the mutable per-frame pool index happens
+        # under the store lock; id resolution above only reads the immutable
+        # frame, so a rejected request leaves the index (and all views)
+        # completely untouched.
         wanted = set(mask_pidx) | set(restore_pidx) | {p for p, _ in op_desired}
-        base_vis = base.resolve_visibility(wanted)
-        desired = dict(base_vis)
-
-        # Combined object form: mask first, restore wins on overlap.
-        for pidx in mask_pidx:
-            desired[pidx] = False
-        for pidx in restore_pidx:
-            desired[pidx] = True
-        # Explicit operation list applied last, in order.
-        for pidx, state in op_desired:
-            desired[pidx] = state
-
-        changes: dict[int, bool] = {
-            pidx: desired[pidx]
-            for pidx in wanted
-            if desired[pidx] != base_vis[pidx]
-        }
-        changed_pidx = sorted(changes.keys(), key=lambda p: frame.point_ids[p])
-
-        dirty_vidx = np.unique(frame.point_vidx[np.asarray(changed_pidx, dtype=np.int64)]) \
-            if changed_pidx else np.array([], dtype=np.int64)
-
-        # ---- construct child delta ---------------------------------------- #
         with self.lock:
+            idx = frame.pool_index
+            if idx is not None and idx.view is base:
+                # Hot path: the index already mirrors the base view, so the
+                # base visibility lookup is O(K) with no chain walking.
+                base_vis = {
+                    p: bool(idx.vis_flat[int(idx.row_of_pidx[p])]) for p in wanted
+                }
+            else:
+                base_vis = base.resolve_visibility(wanted)
+            desired = dict(base_vis)
+
+            # Combined object form: mask first, restore wins on overlap.
+            for pidx in mask_pidx:
+                desired[pidx] = False
+            for pidx in restore_pidx:
+                desired[pidx] = True
+            # Explicit operation list applied last, in order.
+            for pidx, state in op_desired:
+                desired[pidx] = state
+
+            changes: dict[int, bool] = {
+                pidx: desired[pidx]
+                for pidx in wanted
+                if desired[pidx] != base_vis[pidx]
+            }
+            changed_pidx = sorted(changes.keys(), key=lambda p: frame.point_ids[p])
+
+            dirty_vidx = (
+                np.unique(frame.point_vidx[np.asarray(changed_pidx, dtype=np.int64)])
+                if changed_pidx
+                else np.array([], dtype=np.int64)
+            )
+
+            # ---- construct child delta ------------------------------------ #
             view_id = self._alloc_view_id()
             child = View(
                 view_id=view_id,
@@ -776,32 +1040,77 @@ class Store:
                 note=note,
             )
 
-            if len(dirty_vidx):
-                lengths = frame.offsets[dirty_vidx + 1] - frame.offsets[dirty_vidx]
-                pidx_rows = np.concatenate(
-                    [frame.members(int(v)) for v in dirty_vidx]
-                )
-                group_ids = np.repeat(
-                    np.arange(len(dirty_vidx), dtype=np.int64), lengths
-                )
-                vis_state = child.resolve_visibility(set(int(p) for p in pidx_rows))
-                visible = np.asarray(
-                    [vis_state[int(p)] for p in pidx_rows], dtype=bool
-                )
-                vals, winner_rows = grouped_max_pool(
-                    frame.features[pidx_rows],
-                    group_ids,
-                    len(dirty_vidx),
-                    visible,
-                )
-                child.values = vals
-                has = winner_rows < len(pidx_rows)
-                child.winner_pidx[has] = pidx_rows[winner_rows[has]]
+            if idx is not None:
+                snap0 = idx.workload_snapshot()
+                if len(dirty_vidx):
+                    # Bring the index to the base view (a no-op when the last
+                    # edit produced exactly this base — the same-branch hot
+                    # path), apply this batch's actual flips (one bucket
+                    # rebuild each, O(C*sqrt(M))), then read off the dirty
+                    # voxels.  Total index work: O(K * C * sqrt(M)).
+                    _sync_index_to_view(idx, base)
+                    snap1 = idx.workload_snapshot()
+                    for pidx, state in changes.items():
+                        _index_set_visibility(idx, pidx, state)
+                    idx.view = child
+                    for i, v in enumerate(dirty_vidx):
+                        vals, win_rows = _index_query_voxel(idx, int(v))
+                        child.values[i] = vals
+                        has = win_rows >= 0
+                        child.winner_pidx[i, has] = frame.members_flat[win_rows[has]]
+                    snap2 = idx.workload_snapshot()
+                    rows = snap2[4] - snap0[4]
+                    child.index_stats = {
+                        "sync_flips": snap1[0] - snap0[0],
+                        "visibility_flips": snap2[0] - snap1[0],
+                        "bucket_recomputes": snap2[3] - snap0[3],
+                        "bucket_rows_scanned": rows,
+                        "channel_cell_updates": rows * frame.channels,
+                        "max_bucket_rows": idx.bucket_size_max,
+                        "branch_switched": snap2[2] > snap0[2],
+                    }
+                else:
+                    # No actual flip: the child shares the base's state, so
+                    # re-pointing the index is free and keeps the same-branch
+                    # hot path hot.  No sync work is needed otherwise.
+                    if idx.view is base:
+                        idx.view = child
+                    child.index_stats = {
+                        "sync_flips": 0,
+                        "visibility_flips": 0,
+                        "bucket_recomputes": 0,
+                        "bucket_rows_scanned": 0,
+                        "channel_cell_updates": 0,
+                        "max_bucket_rows": idx.bucket_size_max,
+                        "branch_switched": False,
+                    }
+            elif len(dirty_vidx):  # pragma: no cover - defensive fallback
+                self._recompute_dirty_via_grouped_pool(frame, child, dirty_vidx)
 
             self.views[view_id] = child
             self.edit_count += 1
             self.cumulative_voxel_recomputations += len(dirty_vidx)
             return child
+
+    @staticmethod
+    def _recompute_dirty_via_grouped_pool(
+        frame: Frame, child: View, dirty_vidx: np.ndarray
+    ) -> None:
+        """Full per-voxel recompute fallback (only if a frame has no index)."""
+        lengths = frame.offsets[dirty_vidx + 1] - frame.offsets[dirty_vidx]
+        pidx_rows = np.concatenate([frame.members(int(v)) for v in dirty_vidx])
+        group_ids = np.repeat(np.arange(len(dirty_vidx), dtype=np.int64), lengths)
+        vis_state = child.resolve_visibility(set(int(p) for p in pidx_rows))
+        visible = np.asarray([vis_state[int(p)] for p in pidx_rows], dtype=bool)
+        vals, winner_rows = grouped_max_pool(
+            frame.features[pidx_rows],
+            group_ids,
+            len(dirty_vidx),
+            visible,
+        )
+        child.values = vals
+        has = winner_rows < len(pidx_rows)
+        child.winner_pidx[has] = pidx_rows[winner_rows[has]]
 
     # -- backward ----------------------------------------------------------- #
     def backward(
@@ -899,6 +1208,35 @@ class Store:
             "routed_channels": len(routed_pidx),
             "receiving_point_count": len(receiving),
         }
+
+    # -- pool index workload ------------------------------------------------ #
+    def index_totals(self) -> dict[str, Any]:
+        """Cumulative pooling-index workload across all frames."""
+        totals: dict[str, Any] = {
+            "frames_with_index": 0,
+            "flips_applied": 0,
+            "sync_flips": 0,
+            "sync_events": 0,
+            "bucket_recomputes": 0,
+            "bucket_rows_scanned": 0,
+            "channel_cell_updates": 0,
+            "resident_bytes": 0,
+        }
+        for frame in self.frames.values():
+            idx = frame.pool_index
+            if idx is None:
+                continue
+            totals["frames_with_index"] += 1
+            totals["flips_applied"] += idx.flips_applied
+            totals["sync_flips"] += idx.sync_flips
+            totals["sync_events"] += idx.sync_events
+            totals["bucket_recomputes"] += idx.bucket_recomputes
+            totals["bucket_rows_scanned"] += idx.bucket_rows_scanned
+            totals["channel_cell_updates"] += (
+                idx.bucket_rows_scanned * frame.channels
+            )
+            totals["resident_bytes"] += idx.resident_bytes()
+        return totals
 
 
 # A process-wide default store used by the HTTP application.

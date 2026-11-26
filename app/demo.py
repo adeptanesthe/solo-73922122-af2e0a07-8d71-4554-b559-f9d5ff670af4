@@ -7,7 +7,10 @@ on an *old* view.
 
 from __future__ import annotations
 
+import math
 from typing import Any
+
+import numpy as np
 
 from .core import APIError, Store
 from .responses import view_output
@@ -120,8 +123,8 @@ def run_walkthrough(store: Store | None = None) -> dict[str, Any]:
 
     # 5. Backward on the OLD masked view (must still use [2,2] winners) -----
     grads = {
-        0: __import__("numpy").asarray([1.0, 2.0]),
-        1: __import__("numpy").asarray([3.0, 4.0]),
+        0: np.asarray([1.0, 2.0]),
+        1: np.asarray([3.0, 4.0]),
     }
     bw_old = st.backward(masked, grads)
     dense_old = bw_old["dense_gradients"]
@@ -155,7 +158,7 @@ def run_walkthrough(store: Store | None = None) -> dict[str, Any]:
     })
 
     # 6. Backward on the INITIAL view shows tie routing to smallest id ------
-    bw_init = st.backward(root, {0: __import__("numpy").asarray([10.0, 20.0])})
+    bw_init = st.backward(root, {0: np.asarray([10.0, 20.0])})
     expected_init = [
         [10.0, 0.0],   # id1 wins tied ch0 (smallest id)
         [0.0, 20.0],   # id2 wins ch1
@@ -197,6 +200,103 @@ def run_walkthrough(store: Store | None = None) -> dict[str, Any]:
         "rejection": rejected_body,
         "views_before": views_before,
         "views_after": views_after,
+    })
+
+    # 8. Interleaved branches: both mask the SAME winner id 1 --------------
+    # Branch A starts from the root view, branch B from a view where id 2 is
+    # already hidden, so the same mask produces different new winners.
+    branch_a = st.apply_edit(root, mask_raw=[1], note="branch A: mask winner id 1")
+    branch_b1 = st.apply_edit(root, mask_raw=[2], note="branch B: hide id 2 first")
+    # Interleave an edit on branch A's lineage before finishing branch B.
+    branch_a2 = st.apply_edit(branch_a, restore_raw=[1], note="branch A: restore id 1")
+    branch_b2 = st.apply_edit(branch_b1, mask_raw=[1], note="branch B: mask same winner id 1")
+    wa = view_output(branch_a)["voxels"][0]["winner_point_ids"]
+    wb = view_output(branch_b2)["voxels"][0]["winner_point_ids"]
+    check("branch A masking winner id1 -> new winner id2 ([2,2])",
+          wa == [2, 2], [2, 2], wa)
+    check("branch B masking the same winner id1 -> new winner id3 ([3,3])",
+          wb == [3, 3], [3, 3], wb)
+    check("two branches masking the same winner get DIFFERENT new winners",
+          wa != wb, "different winners", {"branch_a": wa, "branch_b": wb})
+    check("interleaved edits keep earlier branch views intact",
+          view_output(branch_a2)["voxels"][0]["winner_point_ids"] == [1, 2]
+          and view_output(branch_b1)["voxels"][0]["winner_point_ids"] == [1, 3],
+          [[1, 2], [1, 3]],
+          [view_output(branch_a2)["voxels"][0]["winner_point_ids"],
+           view_output(branch_b1)["voxels"][0]["winner_point_ids"]])
+    steps.append({
+        "step": 8,
+        "action": "interleaved_two_branch_same_winner_mask",
+        "branches": [
+            {"view_id": branch_a.view_id, "base_view_id": root.view_id,
+             "mask": [1], "voxel0_winners": wa},
+            {"view_id": branch_b1.view_id, "base_view_id": root.view_id,
+             "mask": [2], "voxel0_winners": [1, 3]},
+            {"view_id": branch_a2.view_id, "base_view_id": branch_a.view_id,
+             "restore": [1], "voxel0_winners": [1, 2]},
+            {"view_id": branch_b2.view_id, "base_view_id": branch_b1.view_id,
+             "mask": [1], "voxel0_winners": wb},
+        ],
+        "branch_b2_index_update": branch_b2.index_stats,
+    })
+
+    # 9. Dense voxel: single-point edit workload + depth independence ------
+    m, c9 = 10_000, 4
+    dense_ids = list(range(1, m + 1))
+    dense_coords = [[0, 0, 0]] * m
+    dense_feats = np.random.RandomState(42).randn(m, c9).tolist()
+    dense_frame, dense_root = st.create_frame(dense_ids, dense_coords, dense_feats)
+    idx = dense_frame.pool_index
+    winner0 = int(dense_root.get_voxel_state(0)[1][0])
+    winner0_id = dense_frame.point_ids[winner0]
+
+    e1 = st.apply_edit(dense_root, mask_raw=[winner0_id], note="dense: mask winner")
+    s1 = e1.index_stats
+    bound = math.ceil(math.sqrt(m))
+    check("dense single-point edit applies exactly 1 flip",
+          s1["visibility_flips"] == 1, 1, s1["visibility_flips"])
+    check("dense single-point edit rebuilds exactly 1 bucket",
+          s1["bucket_recomputes"] == 1, 1, s1["bucket_recomputes"])
+    check("bucket rows scanned <= ceil(sqrt(M)) = 100",
+          s1["bucket_rows_scanned"] <= bound, f"<= {bound}", s1["bucket_rows_scanned"])
+    check("channel cell updates = rows * C <= C*sqrt(M) = 400",
+          s1["channel_cell_updates"] == s1["bucket_rows_scanned"] * c9
+          and s1["channel_cell_updates"] <= c9 * bound,
+          f"<= {c9 * bound}", s1["channel_cell_updates"])
+    check("index resident cells stay O(N*C) (<= 8*N*C)",
+          idx.resident_cells() <= 8 * m * c9,
+          f"<= {8 * m * c9}", idx.resident_cells())
+
+    # Chained same-branch edits at growing depth cost the same as depth 1.
+    cur = e1
+    depth_costs = []
+    for i in range(6):
+        if i % 2 == 0:
+            cur = st.apply_edit(cur, restore_raw=[winner0_id])
+        else:
+            cur = st.apply_edit(cur, mask_raw=[winner0_id])
+        depth_costs.append(
+            {"depth": cur.depth, "flips": cur.index_stats["visibility_flips"],
+             "bucket_recomputes": cur.index_stats["bucket_recomputes"],
+             "sync_flips": cur.index_stats["sync_flips"]}
+        )
+    check("chained edits at depth 2..8 keep cost 1 flip / 1 bucket (depth-independent)",
+          all(d["flips"] == 1 and d["bucket_recomputes"] == 1 and d["sync_flips"] == 0
+              for d in depth_costs),
+          "1 flip + 1 bucket rebuild per edit at any depth", depth_costs)
+    steps.append({
+        "step": 9,
+        "action": "dense_voxel_index_workload",
+        "voxel_points_M": m,
+        "channels_C": c9,
+        "masked_point_id": winner0_id,
+        "single_edit_index_update": s1,
+        "sqrt_bound_rows": bound,
+        "sqrt_bound_cell_updates": c9 * bound,
+        "full_recompute_cell_updates_would_be": m * c9,
+        "index_resident_cells": idx.resident_cells(),
+        "index_resident_cells_bound": f"O(N*C) = {m * c9} cells",
+        "chained_edit_costs_by_depth": depth_costs,
     })
 
     all_passed = all(c["passed"] for c in checks)

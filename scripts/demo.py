@@ -11,7 +11,9 @@ required on the host.  It demonstrates:
     2. masking a point -> new view id,
     3. restoring it -> another new view id,
     4. branching and running backward on an OLD view,
-    5. atomic rejection of edits containing unknown point ids.
+    5. atomic rejection of edits containing unknown point ids,
+    6. two interleaved branches masking the same winner and getting
+       different new winners, plus pool-index workload counters.
 """
 
 from __future__ import annotations
@@ -160,6 +162,35 @@ def main() -> int:
     _, still = call("GET", f"/views/{v_initial}/output")
     check("initial view unchanged after rejected edit",
           still["voxels"][0]["winner_point_ids"] == [1, 2])
+
+    # 6. Two branches mask the SAME winner -> different new winners --------
+    print("\n[6] Interleaved branches both mask the same winner (point 1)")
+    _, ba = call("POST", f"/views/{v_initial}/mask", {"point_ids": [1]})
+    v_ba = ba["view_id"]
+    _, bb1 = call("POST", f"/views/{v_initial}/mask", {"point_ids": [2]})
+    v_bb1 = bb1["view_id"]
+    # Interleave an edit on branch A's lineage before finishing branch B.
+    _, ba2 = call("POST", f"/views/{v_ba}/restore", {"point_ids": [1]})
+    _, bb2 = call("POST", f"/views/{v_bb1}/mask", {"point_ids": [1]})
+    wa = ba["voxels"][0]["winner_point_ids"]
+    wb = bb2["voxels"][0]["winner_point_ids"]
+    print(f"   branch A (view {v_ba}): mask 1 -> winners {wa}")
+    print(f"   branch B (view {bb2['view_id']}): mask 2, then mask 1 -> winners {wb}")
+    print(f"   branch B2 index update: {json.dumps(bb2['index_update'])}")
+    check("branch A new winner is point 2 ([2,2])", wa == [2, 2])
+    check("branch B new winner is point 3 ([3,3])", wb == [3, 3])
+    check("same mask, different bases -> different new winners", wa != wb)
+    _, ba2_out = call("GET", f"/views/{ba2['view_id']}/output")
+    check("interleaved branch A view still resolves to [1,2]",
+          ba2_out["voxels"][0]["winner_point_ids"] == [1, 2])
+
+    # 7. Index workload counters -------------------------------------------
+    print("\n[7] Pool index workload counters")
+    _, stats = call("GET", "/stats")
+    pi = stats["pool_index"]
+    print("   ", json.dumps(pi))
+    check("index flips tracked", pi["flips_applied"] > 0)
+    check("bucket recomputes tracked", pi["bucket_recomputes"] >= pi["flips_applied"])
 
     print(f"\nResult: {PASS} passed, {FAIL} failed")
     print("Explore interactively at", BASE + "/docs")

@@ -162,22 +162,39 @@ def test_mask_all_points_empties_voxel(cloud):
     assert child.get_voxel_state(1)[1][0] >= 0
 
 
-def test_only_dirty_voxels_recomputed_with_spy(cloud, monkeypatch):
-    import app.core as core
-
+def test_only_flipped_points_touch_the_index(cloud):
+    """Edits update the pool index proportionally to actual flips."""
     store, frame, root = cloud
-    calls = []
-    orig = core.grouped_max_pool
+    idx = frame.pool_index
+    assert idx is not None
 
-    def spy(features, group_ids, num_groups, visible):
-        calls.append(num_groups)
-        return orig(features, group_ids, num_groups, visible)
-
-    monkeypatch.setattr(core, "grouped_max_pool", spy)
+    snap0 = idx.workload_snapshot()
     store.apply_edit(root, mask_raw=[1])
-    assert calls[-1] == 1  # only one dirty voxel pooled
-    store.apply_edit(root, mask_raw=[1, 4])
-    assert calls[-1] == 2  # two dirty voxels pooled
+    snap1 = idx.workload_snapshot()
+    assert snap1[0] - snap0[0] == 1  # one visibility flip
+    assert snap1[3] - snap0[3] == 1  # one bucket rebuilt
+    # The rebuilt bucket holds point 1's bucket only (voxel 0 has 3 points,
+    # bucket size ceil(sqrt(3)) == 2), never the whole voxel/cloud.
+    assert 1 <= snap1[4] - snap0[4] <= idx.bucket_size_max
+
+    # Two flips in two different voxels -> exactly two bucket rebuilds for
+    # the batch, plus one sync flip to switch the index back to the root
+    # branch (the previous edit left it on the sibling child view).
+    edit2 = store.apply_edit(root, mask_raw=[1, 4])
+    stats2 = edit2.index_stats
+    assert stats2["visibility_flips"] == 2      # this batch's actual flips
+    assert stats2["sync_flips"] == 1            # branch-switch catch-up
+    assert stats2["bucket_recomputes"] == 3     # one per applied flip
+    assert edit2.recomputed_voxels == 2         # only dirty voxels stored
+
+    # No-op edit (already hidden) -> zero index work.
+    masked = store.apply_edit(root, mask_raw=[1])
+    snap4 = idx.workload_snapshot()
+    noop = store.apply_edit(masked, mask_raw=[1])
+    snap5 = idx.workload_snapshot()
+    assert noop.changed_points == 0
+    assert noop.index_stats["bucket_recomputes"] == 0
+    assert snap5 == snap4
 
 
 def test_delta_storage_scales_with_changes_not_cloud(store):
@@ -247,3 +264,195 @@ def test_view_does_not_retain_large_noop_request(cloud):
     # The view's own arrays carry no voxel slots when nothing changed.
     assert child.values.nbytes == 0
     assert child.winner_pidx.nbytes == 0
+
+
+# --------------------------------------------------------------------------- #
+# Sqrt-decomposition pool index: complexity guarantees
+# --------------------------------------------------------------------------- #
+def _dense_store(n=4096, c=3, seed=0):
+    """One dense voxel with n points and c channels."""
+    store = Store()
+    ids = list(range(1, n + 1))
+    coords = [[0, 0, 0]] * n
+    feats = np.random.RandomState(seed).randn(n, c).tolist()
+    frame, root = store.create_frame(ids, coords, feats)
+    return store, frame, root
+
+
+def test_single_flip_dense_voxel_costs_one_bucket():
+    """One visibility flip -> one bucket rebuild -> O(C*sqrt(M)) work."""
+    import math
+
+    n, c = 4096, 3
+    store, frame, root = _dense_store(n, c)
+    child = store.apply_edit(root, mask_raw=[1234])
+    stats = child.index_stats
+    bound_rows = math.ceil(math.sqrt(n))
+    assert stats["visibility_flips"] == 1
+    assert stats["sync_flips"] == 0
+    assert stats["bucket_recomputes"] == 1
+    assert stats["bucket_rows_scanned"] <= bound_rows
+    assert stats["channel_cell_updates"] == stats["bucket_rows_scanned"] * c
+    assert stats["channel_cell_updates"] <= c * bound_rows
+    # The old full-voxel recompute would have scanned n*c cells.
+    assert stats["channel_cell_updates"] < n * c
+
+
+def test_chained_edits_index_work_is_depth_independent():
+    """Same-branch continuation: cost tracks the batch, not the depth."""
+    n, c = 2048, 4
+    store, frame, root = _dense_store(n, c, seed=1)
+    cur = root
+    for i in range(30):
+        if i % 2 == 0:
+            cur = store.apply_edit(cur, mask_raw=[7])
+        else:
+            cur = store.apply_edit(cur, restore_raw=[7])
+        assert cur.depth == i + 1
+        stats = cur.index_stats
+        # Exactly one actual flip per edit, one bucket rebuild, no sync —
+        # identical work at depth 1 and depth 30.
+        assert stats["visibility_flips"] == 1
+        assert stats["sync_flips"] == 0
+        assert stats["bucket_recomputes"] == 1
+        assert stats["branch_switched"] is False
+
+
+def test_index_resident_space_is_linear():
+    """The per-frame index occupies O(N*C) cells; views keep only deltas."""
+    n, c = 2000, 8
+    store, frame, root = _dense_store(n, c, seed=2)
+    idx = frame.pool_index
+    assert idx.resident_cells() <= 8 * n * c
+    # Bucket count never exceeds N.
+    assert idx.bucket_val.shape[0] <= n
+    assert idx.bucket_size_max <= int(np.ceil(np.sqrt(n)))
+    # A chain of edits does not grow the resident index.
+    before = idx.resident_bytes()
+    cur = root
+    for i in range(6):
+        cur = store.apply_edit(cur, mask_raw=[i + 1])
+    assert idx.resident_bytes() == before
+    # ...while each view still stores only its own delta.
+    assert cur.values.shape == (1, c)
+    assert len(cur.vis_delta) == 1
+
+
+def test_rejected_edit_leaves_index_and_views_untouched(cloud):
+    store, frame, root = cloud
+    idx = frame.pool_index
+    view_before = idx.view
+    snap = idx.workload_snapshot()
+    with pytest.raises(APIError) as ei:
+        store.apply_edit(root, mask_raw=[1, 424242], restore_raw=[999])
+    assert ei.value.code == "UNKNOWN_POINT_IDS"
+    # Index not advanced, no flips applied, no view created.
+    assert idx.view is view_before
+    assert idx.workload_snapshot() == snap
+    # Later valid edits see only the state left by valid requests.
+    child = store.apply_edit(root, mask_raw=[1])
+    assert winners(child, 0) == [2, 2]
+    assert winners(root, 0) == [1, 2]
+
+
+def test_two_branches_mask_same_winner_get_different_new_winners(cloud):
+    """Interleaved branches: masking the same winner from different bases."""
+    store, frame, root = cloud
+    # Branch A: mask the channel-0 winner id 1 on the root view.
+    branch_a = store.apply_edit(root, mask_raw=[1])
+    # Branch B: first mask id 2, then (interleaved) the same winner id 1.
+    branch_b1 = store.apply_edit(root, mask_raw=[2])
+    # Interleave an edit on branch A's lineage before continuing branch B.
+    branch_a2 = store.apply_edit(branch_a, restore_raw=[1])
+    branch_b2 = store.apply_edit(branch_b1, mask_raw=[1])
+
+    assert winners(branch_a, 0) == [2, 2]    # new winner after masking id1: id2
+    assert winners(branch_b2, 0) == [3, 3]   # same mask, different base: id3
+    assert winners(branch_a, 0) != winners(branch_b2, 0)
+    # Interleaving never disturbed earlier views.
+    assert winners(branch_a2, 0) == [1, 2]
+    assert winners(branch_b1, 0) == [1, 3]
+    assert winners(root, 0) == [1, 2]
+    # The branch-switching edits report their sync work honestly.
+    assert branch_b2.index_stats["branch_switched"] is True
+    assert branch_b2.index_stats["sync_flips"] >= 1
+
+
+def test_backward_on_old_view_after_indexed_edits(cloud):
+    store, frame, root = cloud
+    masked = store.apply_edit(root, mask_raw=[1])
+    # Drive the index far away on other branches.
+    store.apply_edit(root, mask_raw=[2])
+    store.apply_edit(masked, mask_raw=[2, 3])
+    res = store.backward(masked, {0: np.asarray([1.0, 2.0])})
+    assert res["dense_gradients"][1] == [1.0, 2.0]  # old winner id2
+    assert res["dense_gradients"][0] == [0.0, 0.0]
+
+
+# --------------------------------------------------------------------------- #
+# Randomized differential test vs. a brute-force reference
+# --------------------------------------------------------------------------- #
+def _brute_force_state(frame, view):
+    """(values, winner_pidx) per voxel computed from scratch."""
+    vis = view.resolve_visibility(set(range(frame.num_points)))
+    out = {}
+    for vidx in range(frame.num_voxels):
+        vals, wins = [], []
+        for c in range(frame.channels):
+            best, bestp = None, -1
+            for p in frame.members(vidx):
+                p = int(p)
+                if not vis[p]:
+                    continue
+                x = float(frame.features[p, c])
+                if best is None or x > best:  # strict: first max = smallest id
+                    best, bestp = x, p
+            vals.append(best if best is not None else -np.inf)
+            wins.append(bestp)
+        out[vidx] = (vals, wins)
+    return out
+
+
+def _assert_view_matches_brute_force(frame, view):
+    expected = _brute_force_state(frame, view)
+    for vidx, (vals, wins) in expected.items():
+        got_vals, got_wins, _ = view.get_voxel_state(vidx)
+        assert [float(x) for x in got_vals] == vals
+        assert [int(x) for x in got_wins] == wins
+
+
+def test_randomized_interleaved_edits_match_brute_force():
+    rng = np.random.RandomState(11)
+    n, c = 320, 5
+    # One dense voxel plus many small ones.
+    coords = [[0, 0, 0]] * 150 + [list(x) for x in rng.randint(1, 40, size=(n - 150, 3))]
+    ids = list(range(1, n + 1))
+    feats = rng.randint(0, 50, size=(n, c)).astype(float)  # many ties
+    store = Store()
+    frame, root = store.create_frame(ids, coords, feats.tolist())
+
+    views = [root]
+    for step in range(80):
+        base = views[rng.randint(len(views))]
+        k = int(rng.randint(1, 7))
+        batch = rng.choice(ids, size=k, replace=False).tolist()
+        if rng.rand() < 0.5:
+            child = store.apply_edit(base, mask_raw=batch)
+        else:
+            child = store.apply_edit(base, restore_raw=batch)
+        views.append(child)
+        _assert_view_matches_brute_force(frame, child)
+
+    # Backward on a few old views routes to the winners of their own time.
+    for view in (views[3], views[21], views[-1]):
+        grads = {v: rng.randn(c) for v in (0, 5, 17)}
+        res = store.backward(view, {v: g.copy() for v, g in grads.items()})
+        dense = np.asarray(res["dense_gradients"])
+        expected = np.zeros((n, c))
+        state = _brute_force_state(frame, view)
+        for v, g in grads.items():
+            for ch in range(c):
+                p = state[v][1][ch]
+                if p >= 0:
+                    expected[p, ch] += g[ch]
+        np.testing.assert_allclose(dense, expected)

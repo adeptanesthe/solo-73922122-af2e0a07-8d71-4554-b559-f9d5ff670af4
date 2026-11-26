@@ -59,6 +59,16 @@ def view_meta(view: View) -> dict[str, Any]:
         "dirty_voxel_indices": [int(v) for v in view.dirty_vidx],
         "delta": view.delta_stats(),
         "resident_delta": view.delta_stats(),
+        "index_update": view.index_stats
+        or {
+            "sync_flips": 0,
+            "visibility_flips": 0,
+            "bucket_recomputes": 0,
+            "bucket_rows_scanned": 0,
+            "channel_cell_updates": 0,
+            "max_bucket_rows": None,
+            "branch_switched": False,
+        },
     }
 
 
@@ -152,4 +162,25 @@ def frame_detail(frame: Frame) -> dict[str, Any]:
             "voxels": voxels,
         }
     )
+    idx = frame.pool_index
+    if idx is not None:
+        n, c = frame.num_points, frame.channels
+        summary["pool_index"] = {
+            "type": "sqrt-decomposition over per-voxel buckets",
+            "buckets": int(idx.bucket_val.shape[0]),
+            "bucket_size_max": idx.bucket_size_max,
+            "indexed_view_id": idx.view.view_id,
+            "resident_bytes": idx.resident_bytes(),
+            "resident_cells": idx.resident_cells(),
+            "resident_cells_bound": "O(N*C)",
+            "resident_cells_over_nc": round(idx.resident_cells() / (n * c), 3),
+            "flip_cost_bound": "O(C*ceil(sqrt(M))) per visibility flip",
+            "workload": {
+                "flips_applied": idx.flips_applied,
+                "sync_flips": idx.sync_flips,
+                "sync_events": idx.sync_events,
+                "bucket_recomputes": idx.bucket_recomputes,
+                "bucket_rows_scanned": idx.bucket_rows_scanned,
+            },
+        }
     return summary

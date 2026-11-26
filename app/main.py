@@ -39,6 +39,9 @@ app = FastAPI(
         "* Ties are resolved to the **smallest point id** per channel.\n"
         "* Only voxels containing points whose visibility actually changed are "
         "recomputed; the new view stores just that delta.\n"
+        "* A per-frame sqrt-decomposition index (O(N*C) cells) makes each "
+        "visibility flip cost O(C*sqrt(M)); chained same-branch edits cost "
+        "only the batch's actual flips, independent of view depth.\n"
         "* Backward submits upstream voxel gradients for a view and returns "
         "sparse point gradients routed to the point ids that won at that time.\n"
         "* Edits mentioning unknown point ids reject the entire request.\n\n"
@@ -184,6 +187,7 @@ def health() -> dict[str, Any]:
         "views": len(store.views),
         "edits": store.edit_count,
         "cumulative_voxel_recomputations": store.cumulative_voxel_recomputations,
+        "cumulative_bucket_recomputes": store.index_totals()["bucket_recomputes"],
     }
 
 
@@ -194,6 +198,7 @@ def stats() -> dict[str, Any]:
         "views": len(store.views),
         "edits": store.edit_count,
         "cumulative_voxel_recomputations": store.cumulative_voxel_recomputations,
+        "pool_index": store.index_totals(),
         "view_ids": sorted(store.views.keys()),
         "frame_ids": list(store.frames.keys()),
     }
